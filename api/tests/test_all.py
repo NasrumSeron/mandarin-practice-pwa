@@ -357,6 +357,33 @@ class BadRequestTest(ApiBase):
     def test_stalled_headers_get_408(self):
         self.assert_refused(self.raw(b"GET /health HTTP/1.1\r\nHost: x\r\n"), 408)
 
+    def assert_refused_and_not_stored(self, request, status=400):
+        before = self.store.list(A)
+        self.assert_refused(self.raw(request), status)
+        self.assertEqual(self.store.list(A), before)
+
+    def test_item_id_with_trailing_line_break_is_refused(self):
+        body = json.dumps({"item_id": "t1\n", "mode": "full", "correct": True}).encode()
+        self.assert_refused_and_not_stored(self.post(body))
+
+    def test_malformed_content_length_is_refused(self):
+        n = len(self.BODY)   # 50, so every value below reads as 50 or less if parsed loosely
+        for bad in ("5_0", "+50", "-1", "abc", "50, 50", "0x32", "\u0665\u0660", "5 0", "", f"{n}\r\nContent-Length: 4"):
+            with self.subTest(bad):
+                req = self.post(self.BODY).replace(f"Content-Length: {n}".encode(), f"Content-Length: {bad}".encode())
+                self.assert_refused_and_not_stored(req)
+
+    def test_content_length_with_surrounding_spaces_is_accepted(self):
+        req = self.post(self.BODY).replace(b"Content-Length: 50", b"Content-Length: \t 50 ")
+        self.assertIn(" 200 ", self.raw(req)[0])
+
+    def test_transfer_encoding_is_refused(self):
+        req = self.post(self.BODY).replace(b"Connection: close", b"Transfer-Encoding: chunked")
+        self.assert_refused_and_not_stored(req)
+
+    def test_stalled_request_line_gets_408(self):
+        self.assert_refused(self.raw(b"GET /hea"), 408)
+
     def test_absurd_content_length_is_refused_without_waiting(self):
         self.assert_refused(self.raw(self.post(self.BODY, 10 ** 20)), 400)
 

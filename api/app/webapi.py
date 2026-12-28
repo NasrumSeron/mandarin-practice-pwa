@@ -28,7 +28,8 @@ log = logging.getLogger("mandarin.web")
 
 OPEN = {"/health", "/whoami"}
 MODES = {"word_en", "en_word", "builder", "cloze", "full", "listen", "review"}
-ITEM_ID = re.compile(r"^[A-Za-z0-9_.:-]+$")
+ITEM_ID = re.compile(r"[A-Za-z0-9_.:-]+")
+LENGTH = re.compile(r"[ \t]*([0-9]{1,10})[ \t]*")
 MAX_BODY = 2048
 MAX_BLANK_LINES = 100
 
@@ -71,6 +72,12 @@ class Handler(BaseHTTPRequestHandler):
 
     # Bad requests: the stdlib drops some connections and answers others with an
     # HTML page. Here every one of them gets the same short JSON.
+
+    def handle_one_request(self) -> None:
+        self.raw_requestline = None
+        super().handle_one_request()
+        if self.raw_requestline is None:   # timed out before the first line was complete
+            self._refuse_line(408)
 
     def parse_request(self) -> bool:
         try:
@@ -131,6 +138,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(400)
             return None
 
+    def _length(self) -> int | None:
+        """The body length, 0 if none is given, None if the headers don't say it clearly."""
+        if "Transfer-Encoding" in self.headers:   # never read here
+            return None
+        values = self.headers.get_all("Content-Length", ["0"])
+        m = LENGTH.fullmatch(values[0])
+        return int(m[1]) if m and len(values) == 1 else None
+
     def _send(self, status: int, body) -> None:
         data = json.dumps(body, ensure_ascii=False, default=str).encode("utf-8")
         self.send_response(status)
@@ -178,20 +193,16 @@ class Handler(BaseHTTPRequestHandler):
         path = self._path()
         if path is None:
             return
-        try:
-            n = int(self.headers.get("Content-Length", "0") or 0)
-        except ValueError:
-            n = -1
-        if n > 65536:   # far too big: refuse at once, don't wait for it
+        n = self._length()
+        if n is None or n > 65536:   # unclear or far too big: refuse at once, read nothing
             return self.send_error(400)
         # Always consume the body before replying, or the client sees a reset
         # instead of our 403/400/429.
-        want = max(n, 0)
         try:
-            raw = self.rfile.read(want)
+            raw = self.rfile.read(n)
         except TimeoutError:
             return self.send_error(408)
-        if len(raw) < want:   # the client left part way: never store half a request
+        if len(raw) < n:   # the client left part way: never store half a request
             return self.send_error(400)
         email = self._gate()
         if email is None:
@@ -200,7 +211,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(404, {"ok": False, "error": "not found"})
         if not self.limiter.allow(email):
             return self._send(429, {"ok": False, "error": "too many writes, slow down"})
-        if n <= 0 or n > MAX_BODY:
+        if n == 0 or n > MAX_BODY:
             return self._send(400, {"ok": False, "error": "body missing or too large"})
         try:
             body = json.loads(raw)
@@ -209,7 +220,7 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(body, dict):
             return self._send(400, {"ok": False, "error": "body must be an object"})
         item_id, mode, correct = body.get("item_id"), body.get("mode"), body.get("correct")
-        if not (isinstance(item_id, str) and len(item_id) <= 64 and ITEM_ID.match(item_id)):
+        if not (isinstance(item_id, str) and len(item_id) <= 64 and ITEM_ID.fullmatch(item_id)):
             return self._send(400, {"ok": False, "error": "bad item_id"})
         if not isinstance(mode, str) or mode not in MODES:
             return self._send(400, {"ok": False, "error": "bad mode"})

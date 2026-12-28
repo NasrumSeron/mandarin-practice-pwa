@@ -4,6 +4,7 @@ import logging
 import os
 import pathlib
 import shutil
+import socket
 import tempfile
 import threading
 import unittest
@@ -286,6 +287,88 @@ class ProgressApiTest(ApiBase):
 
     def test_unknown_route(self):
         self.assertEqual(self.call("GET", "/nope", A)[0], 404)
+
+
+class BadRequestTest(ApiBase):
+    """Every bad request gets a short JSON reply: no dropped connection, no HTML page, nothing stored."""
+    BODY = b'{"item_id": "t1", "mode": "full", "correct": true}'
+
+    @classmethod
+    def make(cls):
+        super().make()
+        cls.srv.RequestHandlerClass.timeout = 0.5
+
+    def raw(self, data, close=False):
+        """Send raw bytes; return (status line, headers, body) as text."""
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+            s.sendall(data)
+            if close:
+                s.shutdown(socket.SHUT_WR)
+            out = b""
+            while chunk := s.recv(65536):
+                out += chunk
+        head, _, body = out.decode("utf-8").partition("\r\n\r\n")
+        line, _, headers = head.partition("\r\n")
+        return line, headers, body
+
+    def post(self, body, length=None):
+        n = len(body) if length is None else length
+        return (f"POST /progress HTTP/1.1\r\nHost: x\r\n{HEADER}: {A}\r\nContent-Length: {n}\r\n"
+                "Connection: close\r\n\r\n").encode() + body
+
+    def assert_refused(self, reply, status):
+        line, headers, body = reply
+        self.assertEqual(line.split(" ")[:2], ["HTTP/1.0", str(status)], reply)
+        self.assertIn("application/json", headers)
+        self.assertIs(json.loads(body)["ok"], False)
+
+    def test_broken_absolute_url(self):
+        self.assert_refused(self.raw(b"GET http://[x HTTP/1.1\r\nHost: x\r\n\r\n"), 400)
+
+    def test_broken_absolute_url_on_post(self):
+        self.assert_refused(self.raw(self.post(self.BODY).replace(b"/progress", b"http://[x")), 400)
+
+    def test_deeply_nested_json(self):
+        self.assert_refused(self.raw(self.post(b'{"item_id": ' + b"[" * 2000)), 400)
+
+    def test_unknown_method_is_json_without_echo(self):
+        reply = self.raw(b"FOO /bank HTTP/1.1\r\nHost: x\r\n\r\n")
+        self.assert_refused(reply, 405)
+        self.assertNotIn("FOO", reply[2])
+
+    def test_oversize_request_line_is_json(self):
+        self.assert_refused(self.raw(b"GET /" + b"a" * 65532), 414)
+
+    def test_http_09_gets_a_status_line(self):
+        self.assert_refused(self.raw(b"GET /health\r\n\r\n"), 400)
+
+    def test_blank_line_before_a_request_is_skipped(self):
+        self.assertIn(" 200 ", self.raw(b"\r\nGET /health HTTP/1.1\r\nHost: x\r\n\r\n")[0])
+
+    def test_endless_blank_lines_are_refused(self):
+        self.assert_refused(self.raw(b"\r\n" * 101), 400)
+
+    def test_only_odd_whitespace_then_eof_is_refused(self):
+        self.assert_refused(self.raw(b"\xa0\r\n", close=True), 400)
+
+    def test_server_header_hides_python(self):
+        self.assertNotIn("Python", self.raw(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")[1])
+
+    def test_stalled_headers_get_408(self):
+        self.assert_refused(self.raw(b"GET /health HTTP/1.1\r\nHost: x\r\n"), 408)
+
+    def test_absurd_content_length_is_refused_without_waiting(self):
+        self.assert_refused(self.raw(self.post(self.BODY, 10 ** 20)), 400)
+
+    def test_cut_off_body_is_not_stored(self):
+        before = self.store.list(A)
+        self.assert_refused(self.raw(self.post(self.BODY, len(self.BODY) + 10), close=True), 400)
+        self.assertEqual(self.store.list(A), before)
+
+    def test_stalled_body_gets_408_and_is_not_stored(self):
+        before = self.store.list(A)
+        self.assert_refused(self.raw(self.post(self.BODY, len(self.BODY) + 10)), 408)
+        self.assertEqual(self.store.list(A), before)
 
 
 class EmptyAllowlistTest(ApiBase):

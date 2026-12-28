@@ -30,6 +30,7 @@ OPEN = {"/health", "/whoami"}
 MODES = {"word_en", "en_word", "builder", "cloze", "full", "listen", "review"}
 ITEM_ID = re.compile(r"^[A-Za-z0-9_.:-]+$")
 MAX_BODY = 2048
+MAX_BLANK_LINES = 100
 
 
 class RateLimiter:
@@ -52,12 +53,83 @@ class RateLimiter:
             return True
 
 
+def _blank(line: bytes) -> bool:
+    """Blank the way the stdlib parser sees it (0x1c-0x1f, 0x85 and 0xa0 count as whitespace)."""
+    return not line.decode("iso-8859-1").split()
+
+
 class Handler(BaseHTTPRequestHandler):
     bank = store = identity = limiter = None
     allow_pending = True
+    timeout = 10   # a client that sends half a request gets a 408, not a hang
 
     def log_message(self, *_a):
         pass
+
+    def version_string(self) -> str:
+        return "mandarin"   # no Python version in the Server header
+
+    # Bad requests: the stdlib drops some connections and answers others with an
+    # HTML page. Here every one of them gets the same short JSON.
+
+    def parse_request(self) -> bool:
+        try:
+            return self._parse_request()
+        except TimeoutError:
+            return self._refuse_line(408)
+
+    def _parse_request(self) -> bool:
+        blanks, odd = 0, False
+        while self.raw_requestline and _blank(self.raw_requestline):
+            blanks += 1
+            odd = odd or bool(self.raw_requestline.strip(b"\r\n"))
+            if blanks > MAX_BLANK_LINES:
+                return self._refuse_line(400)
+            self.raw_requestline = self.rfile.readline(65537)
+            if len(self.raw_requestline) > 65536:
+                return self._refuse_line(414)
+        if not self.raw_requestline:
+            if odd:
+                return self._refuse_line(400)
+            self.close_connection = True   # only line breaks, then the client left
+            return False
+        if not super().parse_request():
+            return False
+        if self.request_version == "HTTP/0.9":   # its replies have no status line
+            self.send_error(400)
+            return False
+        return True
+
+    def _refuse_line(self, status: int) -> bool:
+        self.requestline, self.command = "", None
+        self.send_error(status)
+        return False
+
+    def send_error(self, code, message=None, explain=None) -> None:
+        code = 405 if code == 501 else code
+        self.close_connection = True
+        self.request_version = "HTTP/1.1"   # always send a status line
+        data = json.dumps({"ok": False, "error": "bad request"}).encode("utf-8")
+        try:
+            self.send_response(code)
+            if code == 405:
+                self.send_header("Allow", "GET, POST")
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+        except OSError:
+            pass   # the client has gone
+
+    def _path(self) -> str | None:
+        """The request path, or None after sending 400 (e.g. for `http://[x`)."""
+        try:
+            return urlparse(self.path).path
+        except ValueError:
+            self.send_error(400)
+            return None
 
     def _send(self, status: int, body) -> None:
         data = json.dumps(body, ensure_ascii=False, default=str).encode("utf-8")
@@ -81,7 +153,9 @@ class Handler(BaseHTTPRequestHandler):
         return None
 
     def do_GET(self):
-        path = urlparse(self.path).path
+        path = self._path()
+        if path is None:
+            return
         if path == "/health":
             n = self.bank.phrase_count(self.allow_pending)
             return self._send(200, {"ok": True, "bank_ok": self.bank.doc is not None
@@ -101,14 +175,24 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404, {"ok": False, "error": "not found"})
 
     def do_POST(self):
-        path = urlparse(self.path).path
+        path = self._path()
+        if path is None:
+            return
         try:
             n = int(self.headers.get("Content-Length", "0") or 0)
         except ValueError:
             n = -1
-        # Always consume (a bounded amount of) the body before replying, or the
-        # client sees a reset instead of our 403/400/429.
-        raw = self.rfile.read(min(max(n, 0), 65536)) if n > 0 else b""
+        if n > 65536:   # far too big: refuse at once, don't wait for it
+            return self.send_error(400)
+        # Always consume the body before replying, or the client sees a reset
+        # instead of our 403/400/429.
+        want = max(n, 0)
+        try:
+            raw = self.rfile.read(want)
+        except TimeoutError:
+            return self.send_error(408)
+        if len(raw) < want:   # the client left part way: never store half a request
+            return self.send_error(400)
         email = self._gate()
         if email is None:
             return
@@ -120,7 +204,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(400, {"ok": False, "error": "body missing or too large"})
         try:
             body = json.loads(raw)
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, RecursionError):   # RecursionError: nested too deep
             return self._send(400, {"ok": False, "error": "body is not valid JSON"})
         if not isinstance(body, dict):
             return self._send(400, {"ok": False, "error": "body must be an object"})
